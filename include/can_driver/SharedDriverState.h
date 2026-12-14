@@ -88,8 +88,11 @@ public:
         std::uint64_t txLinkUnavailable{0};
         std::uint64_t txError{0};
         std::uint64_t rxError{0};
+        std::uint64_t busOffCount{0};
         std::int64_t lastTxLinkUnavailableSteadyNs{0};
         std::int64_t lastRxSteadyNs{0};
+        std::int64_t lastBusOffSteadyNs{0};
+        double estimatedBusLoad{0.0};
     };
 
     void registerAxis(const AxisKey &key)

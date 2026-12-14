@@ -64,6 +64,7 @@ struct PpAxisRefreshScheduleState {
     std::array<std::chrono::steady_clock::time_point, kPpRefreshQueryCount> lastDue {};
     std::array<std::chrono::steady_clock::time_point, kPpRefreshQueryCount> lastIssued {};
     std::size_t pressureCursor{0};
+    bool phaseStaggerApplied{false};
 };
 
 struct DmAxisRefreshSnapshot {
@@ -135,13 +136,45 @@ inline std::chrono::milliseconds PpRefreshPeriod(PpRefreshQuery query,
     case PpRefreshQuery::Mode:
     case PpRefreshQuery::Enable:
     case PpRefreshQuery::Fault:
-        return priority ? std::chrono::milliseconds(50) : std::chrono::milliseconds(100);
+        // Steady-state 5 Hz (200 ms) stays safely under CanDriverSystem's 250 ms
+        // feedback_warn_ms while cutting non-motion status polling by 50%.
+        return priority ? std::chrono::milliseconds(50) : std::chrono::milliseconds(200);
     case PpRefreshQuery::Current:
-        // 压力模式后续改成“限预算不饿死字段”。当前先保证 freshness 上限。
-        (void)queryPressureActive;
-        return std::chrono::milliseconds(100);
+        // Current is telemetry-only (not in safety fieldLimits[0..4]); throttle
+        // to 4 Hz normally and 2 Hz under bus pressure (>50% load / backpressure).
+        return queryPressureActive ? std::chrono::milliseconds(500)
+                                   : std::chrono::milliseconds(250);
     }
-    return std::chrono::milliseconds(100);
+    return std::chrono::milliseconds(200);
+}
+
+inline void ApplyPpAxisPhaseStagger(std::size_t axisIndex,
+                                    std::size_t axisCount,
+                                    PpAxisRefreshScheduleState *state)
+{
+    if (!state || state->phaseStaggerApplied || axisCount <= 1u) {
+        return;
+    }
+    state->phaseStaggerApplied = true;
+    if (axisIndex == 0u) {
+        return;
+    }
+    // Shift non-position queries slightly earlier on the first staggered cycle so
+    // multiple PP axes on the same bus never violate freshness deadlines yet stay
+    // permanently phase-staggered across a 100 ms window.
+    const auto staggerMs = std::chrono::milliseconds((axisIndex * 100u) / axisCount);
+    constexpr std::array<PpRefreshQuery, 4> kStaggeredQueries = {
+        PpRefreshQuery::Mode,
+        PpRefreshQuery::Enable,
+        PpRefreshQuery::Fault,
+        PpRefreshQuery::Current,
+    };
+    for (const auto query : kStaggeredQueries) {
+        const auto index = PpRefreshQueryIndex(query);
+        if (state->lastIssued[index] != std::chrono::steady_clock::time_point {}) {
+            state->lastIssued[index] -= staggerMs;
+        }
+    }
 }
 
 inline PpRefreshPlan BuildPpRefreshPlan(std::chrono::steady_clock::time_point now,

@@ -57,14 +57,29 @@ TEST(RefreshSchedulerTest, PpHealthyPlanKeepsAllFieldsWithinDeadline)
 
     const auto plan2 =
         can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(100), false, snapshot, &state);
-    EXPECT_EQ(plan2.count, can_driver::kPpRefreshQueryCount);
-    EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Current));
+    ASSERT_EQ(plan2.count, 2u);
+    EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Position));
+    EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Velocity));
+    EXPECT_FALSE(planContains(plan2, can_driver::PpRefreshQuery::Mode));
+    EXPECT_FALSE(planContains(plan2, can_driver::PpRefreshQuery::Current));
     noteIssued(t0 + std::chrono::milliseconds(100), &state, plan2);
 
     const auto plan3 =
-        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(150), false, snapshot, &state);
-    ASSERT_EQ(plan3.count, 1u);
-    EXPECT_EQ(plan3.items[0], can_driver::PpRefreshQuery::Position);
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(200), false, snapshot, &state);
+    ASSERT_EQ(plan3.count, 5u);
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Position));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Velocity));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Mode));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Enable));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Fault));
+    EXPECT_FALSE(planContains(plan3, can_driver::PpRefreshQuery::Current));
+    noteIssued(t0 + std::chrono::milliseconds(200), &state, plan3);
+
+    const auto plan4 =
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(250), false, snapshot, &state);
+    ASSERT_EQ(plan4.count, 2u);
+    EXPECT_TRUE(planContains(plan4, can_driver::PpRefreshQuery::Position));
+    EXPECT_TRUE(planContains(plan4, can_driver::PpRefreshQuery::Current));
 }
 
 TEST(RefreshSchedulerTest, PpPriorityPlanAcceleratesLifecycleQueriesTo50Ms)
@@ -123,11 +138,29 @@ TEST(RefreshSchedulerTest, PpPressurePlanKeepsBudgetAndRotatesDeferredFields)
 
     const auto plan2 =
         can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(100), true, snapshot, &state);
-    ASSERT_EQ(plan2.count, 4u);
+    ASSERT_EQ(plan2.count, 2u);
     EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Position));
     EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Velocity));
-    EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Mode));
-    EXPECT_TRUE(planContains(plan2, can_driver::PpRefreshQuery::Enable));
+    EXPECT_FALSE(planContains(plan2, can_driver::PpRefreshQuery::Mode));
+    EXPECT_FALSE(planContains(plan2, can_driver::PpRefreshQuery::Current));
+    noteIssued(t0 + std::chrono::milliseconds(100), &state, plan2);
+
+    const auto plan3 =
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(200), true, snapshot, &state);
+    ASSERT_EQ(plan3.count, 4u);
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Position));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Velocity));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Mode));
+    EXPECT_TRUE(planContains(plan3, can_driver::PpRefreshQuery::Enable));
+    noteIssued(t0 + std::chrono::milliseconds(200), &state, plan3);
+
+    // Under pressure mode, Current is throttled to 500 ms (2 Hz).
+    const auto plan4 =
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(500), true, snapshot, &state);
+    EXPECT_FALSE(planContains(plan4, can_driver::PpRefreshQuery::Current));
+    const auto plan5 =
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(550), true, snapshot, &state);
+    EXPECT_TRUE(planContains(plan5, can_driver::PpRefreshQuery::Current));
 }
 
 TEST(RefreshSchedulerTest, PpPriorityQueryDetectionCoversRecoverAndModeMismatch)
@@ -171,9 +204,9 @@ TEST(RefreshSchedulerTest, PpPressureSchedulingStateStaysIndependentPerAxis)
     noteIssued(t0 + std::chrono::milliseconds(50), &axisA, planA1);
 
     const auto planA2 =
-        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(100), true, snapshot, &axisA);
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(200), true, snapshot, &axisA);
     const auto planB2 =
-        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(100), true, snapshot, &axisB);
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(200), true, snapshot, &axisB);
 
     EXPECT_TRUE(planContains(planA2, can_driver::PpRefreshQuery::Mode));
     EXPECT_TRUE(planContains(planA2, can_driver::PpRefreshQuery::Enable));
@@ -184,6 +217,37 @@ TEST(RefreshSchedulerTest, PpPressureSchedulingStateStaysIndependentPerAxis)
     EXPECT_TRUE(planContains(planB2, can_driver::PpRefreshQuery::Current));
     EXPECT_FALSE(planContains(planB2, can_driver::PpRefreshQuery::Mode));
     EXPECT_FALSE(planContains(planB2, can_driver::PpRefreshQuery::Enable));
+}
+
+TEST(RefreshSchedulerTest, PpPhaseStaggerSpreadsMultiAxisNonPositionQueries)
+{
+    can_driver::PpAxisRefreshSnapshot snapshot;
+    snapshot.feedbackSeen = true;
+    snapshot.enabled = true;
+    snapshot.desiredModeValid = true;
+    snapshot.feedbackMode = CanProtocol::MotorMode::Position;
+    snapshot.desiredMode = CanProtocol::MotorMode::Position;
+    snapshot.intent = can_driver::AxisIntent::Run;
+
+    can_driver::PpAxisRefreshScheduleState axis0;
+    can_driver::PpAxisRefreshScheduleState axis1;
+    const auto t0 = steady_tp {} + std::chrono::milliseconds(1000);
+
+    noteIssued(t0, &axis0, can_driver::BuildPpRefreshPlan(t0, false, snapshot, &axis0));
+    noteIssued(t0, &axis1, can_driver::BuildPpRefreshPlan(t0, false, snapshot, &axis1));
+    can_driver::ApplyPpAxisPhaseStagger(0, 2, &axis0);
+    can_driver::ApplyPpAxisPhaseStagger(1, 2, &axis1);
+
+    // Axis 1 is staggered 50 ms earlier, so its 200 ms status queries fire at t0 + 150 ms
+    // while axis 0 waits until t0 + 200 ms.
+    const auto plan0At150 =
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(150), false, snapshot, &axis0);
+    const auto plan1At150 =
+        can_driver::BuildPpRefreshPlan(t0 + std::chrono::milliseconds(150), false, snapshot, &axis1);
+    EXPECT_FALSE(planContains(plan0At150, can_driver::PpRefreshQuery::Mode));
+    EXPECT_TRUE(planContains(plan1At150, can_driver::PpRefreshQuery::Mode));
+    EXPECT_TRUE(planContains(plan1At150, can_driver::PpRefreshQuery::Enable));
+    EXPECT_TRUE(planContains(plan1At150, can_driver::PpRefreshQuery::Fault));
 }
 
 TEST(RefreshSchedulerTest, DmRunIntentSchedulesFastKeepalive)

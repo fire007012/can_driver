@@ -22,6 +22,9 @@ class SocketCanController : public CanTransport {
     friend class DeviceManagerTestAccessor;
 
 public:
+    static constexpr std::uint32_t kDefaultBitrate = 1000000u;
+    static constexpr double kBusLoadWarnThreshold = 0.50;
+
     struct Stats {
         std::uint64_t txOk{0};
         std::uint64_t txBackpressure{0};
@@ -31,8 +34,11 @@ public:
         std::uint64_t rxOk{0};
         std::uint64_t rxError{0};
         std::uint64_t rxShortRead{0};
+        std::uint64_t busOffCount{0};
         std::int64_t lastTxLinkUnavailableSteadyNs{0};
         std::int64_t lastRxSteadyNs{0};
+        std::int64_t lastBusOffSteadyNs{0};
+        double estimatedBusLoad{0.0};
     };
 
     SocketCanController();
@@ -56,10 +62,13 @@ public:
     std::size_t addReceiveHandler(ReceiveHandler handler) override;
     void removeReceiveHandler(std::size_t handlerId) override;
     void setErrorFrameHandler(ErrorFrameHandler handler);
+    void setBitrate(std::uint32_t bitrate);
 
     bool isReady() const;
     std::string device() const;
     Stats snapshotStats() const;
+
+    static std::uint32_t estimateCanFrameBits(std::uint8_t dlc, bool isExtended);
 
 private:
     void receiveLoop();
@@ -71,6 +80,7 @@ private:
     static bool shouldReceiveOwnMessages(bool loopback);
     static bool isBackpressureSendError(int errorCode);
     static bool isLinkUnavailableSendError(int errorCode);
+    void recordBusTrafficBits(std::uint32_t bits, std::int64_t nowNs);
     void resetStats();
 
     std::atomic<bool> initialized_{false};
@@ -84,8 +94,15 @@ private:
     std::atomic<std::uint64_t> rxOkCount_{0};
     std::atomic<std::uint64_t> rxErrorCount_{0};
     std::atomic<std::uint64_t> rxShortReadCount_{0};
+    std::atomic<std::uint64_t> busOffCount_{0};
     std::atomic<std::int64_t> lastTxLinkUnavailableSteadyNs_{0};
     std::atomic<std::int64_t> lastRxSteadyNs_{0};
+    std::atomic<std::int64_t> lastBusOffSteadyNs_{0};
+    mutable std::mutex busLoadMutex_;
+    std::uint32_t bitrate_{kDefaultBitrate};
+    std::int64_t busLoadWindowStartNs_{0};
+    std::uint64_t busLoadWindowBits_{0};
+    double estimatedBusLoad_{0.0};
     std::unordered_map<std::size_t, ReceiveHandler> handlers_;
     ErrorFrameHandler errorFrameHandler_;
     mutable std::mutex handlerMutex_;

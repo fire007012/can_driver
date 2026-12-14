@@ -90,6 +90,7 @@ private:
     struct DeviceRefreshRuntime {
         std::string deviceName;
         std::weak_ptr<can_driver::SharedDriverState> sharedState;
+        std::weak_ptr<SocketCanController> transport;
         std::weak_ptr<MtCan> mtProtocol;
         std::weak_ptr<EyouCan> ppProtocol;
         std::weak_ptr<DamiaoCan> dmProtocol;

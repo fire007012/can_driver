@@ -16,6 +16,9 @@ public:
   static bool isLinkUnavailable(int errorCode){ return SocketCanController::isLinkUnavailableSendError(errorCode); }
   static SocketCanController::Stats stats(SocketCanController& c){ return c.snapshotStats(); }
   static void handleFrame(SocketCanController& c, const can_frame& f){ c.handleReceivedFrame(f); }
+  static void recordTraffic(SocketCanController& c, std::uint32_t bits, std::int64_t nowNs){
+    c.recordBusTrafficBits(bits, nowNs);
+  }
   static void seedStats(SocketCanController& c){
     c.txOkCount_.store(3);
     c.txBackpressureCount_.store(2);
@@ -25,8 +28,10 @@ public:
     c.rxOkCount_.store(6);
     c.rxErrorCount_.store(7);
     c.rxShortReadCount_.store(8);
+    c.busOffCount_.store(2);
     c.lastTxLinkUnavailableSteadyNs_.store(10);
     c.lastRxSteadyNs_.store(9);
+    c.lastBusOffSteadyNs_.store(11);
   }
 };
 
@@ -88,8 +93,11 @@ TEST(SocketCanController, ShutdownResetsState){
   EXPECT_EQ(stats.rxOk, 0u);
   EXPECT_EQ(stats.rxError, 0u);
   EXPECT_EQ(stats.rxShortRead, 0u);
+  EXPECT_EQ(stats.busOffCount, 0u);
   EXPECT_EQ(stats.lastTxLinkUnavailableSteadyNs, 0);
   EXPECT_EQ(stats.lastRxSteadyNs, 0);
+  EXPECT_EQ(stats.lastBusOffSteadyNs, 0);
+  EXPECT_DOUBLE_EQ(stats.estimatedBusLoad, 0.0);
 }
 
 TEST(SocketCanController, LoopbackPolicyPreservesLocalSniffing){
@@ -128,6 +136,8 @@ TEST(SocketCanController, ErrorFrameIncrementsRxErrorWithoutDataDispatch) {
 
   auto stats = SocketCanControllerTestAccessor::stats(ctrl);
   EXPECT_EQ(stats.rxError, 1u);
+  EXPECT_EQ(stats.busOffCount, 1u);
+  EXPECT_GT(stats.lastBusOffSteadyNs, 0);
   EXPECT_EQ(stats.rxOk, 0u);
   EXPECT_EQ(stats.lastRxSteadyNs, 0);
   EXPECT_EQ(errorFrames, 1u);
@@ -143,8 +153,25 @@ TEST(SocketCanController, ErrorFrameIncrementsRxErrorWithoutDataDispatch) {
 
   stats = SocketCanControllerTestAccessor::stats(ctrl);
   EXPECT_EQ(stats.rxError, 1u);
+  EXPECT_EQ(stats.busOffCount, 1u);
   EXPECT_EQ(stats.rxOk, 1u);
   EXPECT_GT(stats.lastRxSteadyNs, 0);
   EXPECT_EQ(errorFrames, 1u);
   EXPECT_EQ(dataFrames, 1u);
+}
+
+TEST(SocketCanController, EstimatesBusLoadAcrossOneSecondWindow) {
+  SocketCanController ctrl;
+  ctrl.setBitrate(1000000u);
+
+  EXPECT_EQ(SocketCanController::estimateCanFrameBits(8, false), 130u);
+  EXPECT_EQ(SocketCanController::estimateCanFrameBits(0, false), 53u);
+  EXPECT_EQ(SocketCanController::estimateCanFrameBits(8, true), 154u);
+
+  const std::int64_t t0 = 1000000000LL;
+  SocketCanControllerTestAccessor::recordTraffic(ctrl, 250000u, t0);
+  SocketCanControllerTestAccessor::recordTraffic(ctrl, 350000u, t0 + 1000000000LL);
+
+  const auto stats = SocketCanControllerTestAccessor::stats(ctrl);
+  EXPECT_NEAR(stats.estimatedBusLoad, 0.60, 1e-6);
 }

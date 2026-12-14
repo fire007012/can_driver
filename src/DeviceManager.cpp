@@ -182,6 +182,10 @@ void DeviceManager::syncDeviceRefreshRuntimeLocked(const std::string &device)
     }
     runtime->deviceName = device;
     runtime->sharedState = sharedState_;
+    const auto transportIt = transports_.find(device);
+    runtime->transport = (transportIt != transports_.end())
+                             ? transportIt->second
+                             : std::shared_ptr<SocketCanController>();
     const auto mtIt = mtProtocols_.find(device);
     runtime->mtProtocol =
         (mtIt != mtProtocols_.end()) ? mtIt->second : std::shared_ptr<MtCan>();
@@ -209,10 +213,21 @@ void DeviceManager::syncDeviceRefreshRuntimeLocked(const std::string &device)
             {
                 std::lock_guard<std::mutex> lock(runtime->scheduleMutex);
                 const auto cycle = runtime->refreshCycleCount++;
+                double observedBusLoad = 0.0;
+                if (const auto transport = runtime->transport.lock()) {
+                    observedBusLoad = transport->snapshotStats().estimatedBusLoad;
+                }
                 if (const auto sharedState = runtime->sharedState.lock()) {
+                    sharedState->mutateDeviceHealth(
+                        runtime->deviceName,
+                        [observedBusLoad](can_driver::SharedDriverState::DeviceHealthState *health) {
+                            health->estimatedBusLoad = observedBusLoad;
+                        });
                     can_driver::SharedDriverState::DeviceHealthState deviceHealth;
                     if (sharedState->getDeviceHealth(runtime->deviceName, &deviceHealth)) {
-                        if (deviceHealth.txBackpressure > runtime->lastObservedTxBackpressure) {
+                        if (deviceHealth.txBackpressure > runtime->lastObservedTxBackpressure ||
+                            deviceHealth.estimatedBusLoad >
+                                SocketCanController::kBusLoadWarnThreshold) {
                             runtime->queryPressureUntilCycle = std::max(
                                 runtime->queryPressureUntilCycle, cycle + kQueryPressureHoldCycles);
                         }
@@ -293,6 +308,12 @@ void DeviceManager::syncDeviceRefreshRuntimeLocked(const std::string &device)
                             auto &scheduleState = runtime->ppScheduleStates[motorIds[i]];
                             can_driver::NotePpRefreshQueryIssued(
                                 now, &scheduleState, plan.items[j]);
+                        }
+                        if (motorIds.size() > 1u &&
+                            !can_driver::NeedsPpPriorityLifecycleQueries(snapshot)) {
+                            std::lock_guard<std::mutex> lock(runtime->scheduleMutex);
+                            auto &scheduleState = runtime->ppScheduleStates[motorIds[i]];
+                            can_driver::ApplyPpAxisPhaseStagger(i, motorIds.size(), &scheduleState);
                         }
                     }
                     const auto nextSleep = clampRefreshSleep(protocol->refreshSleepInterval());
@@ -513,11 +534,14 @@ void DeviceManager::attachTransportHealthCallbacksLocked(const std::string &devi
                 return;
             }
             const bool busOff = (frame.can_id & CAN_ERR_BUSOFF) != 0U;
+            const auto nowNs = can_driver::SharedDriverSteadyNowNs();
             state->mutateDeviceHealth(
                 device,
-                [busOff](can_driver::SharedDriverState::DeviceHealthState *health) {
+                [busOff, nowNs](can_driver::SharedDriverState::DeviceHealthState *health) {
                     ++health->rxError;
                     if (busOff) {
+                        ++health->busOffCount;
+                        health->lastBusOffSteadyNs = nowNs;
                         health->transportReady = false;
                     }
                 });
@@ -534,8 +558,11 @@ void DeviceManager::syncDeviceHealthLocked(const std::string &device, bool trans
     std::uint64_t txLinkUnavailable = 0;
     std::uint64_t txError = 0;
     std::uint64_t rxError = 0;
+    std::uint64_t busOffCount = 0;
     std::int64_t lastTxLinkUnavailableSteadyNs = 0;
     std::int64_t lastRxSteadyNs = 0;
+    std::int64_t lastBusOffSteadyNs = 0;
+    double estimatedBusLoad = 0.0;
 
     const auto socketIt = transports_.find(device);
     if (socketIt != transports_.end() && socketIt->second) {
@@ -544,8 +571,11 @@ void DeviceManager::syncDeviceHealthLocked(const std::string &device, bool trans
         txLinkUnavailable = stats.txLinkUnavailable;
         txError = stats.txError;
         rxError = stats.rxError;
+        busOffCount = stats.busOffCount;
         lastTxLinkUnavailableSteadyNs = stats.lastTxLinkUnavailableSteadyNs;
         lastRxSteadyNs = stats.lastRxSteadyNs;
+        lastBusOffSteadyNs = stats.lastBusOffSteadyNs;
+        estimatedBusLoad = stats.estimatedBusLoad;
     } else {
         const auto udpIt = udpTransports_.find(device);
         if (udpIt != udpTransports_.end() && udpIt->second) {
@@ -566,15 +596,21 @@ void DeviceManager::syncDeviceHealthLocked(const std::string &device, bool trans
          txLinkUnavailable,
          txError,
          rxError,
+         busOffCount,
          lastTxLinkUnavailableSteadyNs,
-         lastRxSteadyNs](can_driver::SharedDriverState::DeviceHealthState *health) {
+         lastRxSteadyNs,
+         lastBusOffSteadyNs,
+         estimatedBusLoad](can_driver::SharedDriverState::DeviceHealthState *health) {
             health->transportReady = transportReady;
             health->txBackpressure = txBackpressure;
             health->txLinkUnavailable = txLinkUnavailable;
             health->txError = txError;
             health->rxError = rxError;
+            health->busOffCount = busOffCount;
             health->lastTxLinkUnavailableSteadyNs = lastTxLinkUnavailableSteadyNs;
             health->lastRxSteadyNs = lastRxSteadyNs;
+            health->lastBusOffSteadyNs = lastBusOffSteadyNs;
+            health->estimatedBusLoad = estimatedBusLoad;
         });
 }
 

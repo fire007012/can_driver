@@ -146,10 +146,67 @@ SocketCanController::Stats SocketCanController::snapshotStats() const {
   stats.rxOk = rxOkCount_.load(std::memory_order_relaxed);
   stats.rxError = rxErrorCount_.load(std::memory_order_relaxed);
   stats.rxShortRead = rxShortReadCount_.load(std::memory_order_relaxed);
+  stats.busOffCount = busOffCount_.load(std::memory_order_relaxed);
   stats.lastTxLinkUnavailableSteadyNs =
       lastTxLinkUnavailableSteadyNs_.load(std::memory_order_relaxed);
   stats.lastRxSteadyNs = lastRxSteadyNs_.load(std::memory_order_relaxed);
+  stats.lastBusOffSteadyNs = lastBusOffSteadyNs_.load(std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(busLoadMutex_);
+    stats.estimatedBusLoad = estimatedBusLoad_;
+  }
   return stats;
+}
+
+void SocketCanController::setBitrate(std::uint32_t bitrate) {
+  if (bitrate == 0u) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(busLoadMutex_);
+  bitrate_ = bitrate;
+}
+
+std::uint32_t SocketCanController::estimateCanFrameBits(std::uint8_t dlc, bool isExtended) {
+  const std::uint32_t clampedDlc = std::min<std::uint32_t>(dlc, 8u);
+  const std::uint32_t payloadBits = clampedDlc * 8u;
+  // Standard CAN 2.0A: 47 fixed bits + worst-case bit stuffing (34 + 8*dlc)/5.
+  // Extended CAN 2.0B: 67 fixed bits + worst-case bit stuffing (54 + 8*dlc)/5.
+  const std::uint32_t fixedBits = isExtended ? 67u : 47u;
+  const std::uint32_t stuffedRegionBits = (isExtended ? 54u : 34u) + payloadBits;
+  return fixedBits + payloadBits + (stuffedRegionBits / 5u);
+}
+
+void SocketCanController::recordBusTrafficBits(std::uint32_t bits, std::int64_t nowNs) {
+  double reportedBusLoad = 0.0;
+  bool warnHighLoad = false;
+  {
+    std::lock_guard<std::mutex> lock(busLoadMutex_);
+    if (busLoadWindowStartNs_ == 0 || nowNs < busLoadWindowStartNs_) {
+      busLoadWindowStartNs_ = nowNs;
+      busLoadWindowBits_ = bits;
+      return;
+    }
+    busLoadWindowBits_ += bits;
+    const std::int64_t elapsedNs = nowNs - busLoadWindowStartNs_;
+    if (elapsedNs >= 1000000000LL) {
+      const double elapsedSec = static_cast<double>(elapsedNs) / 1e9;
+      const double capacityBits = elapsedSec * static_cast<double>(bitrate_);
+      estimatedBusLoad_ = (capacityBits > 0.0)
+          ? std::min(1.0, static_cast<double>(busLoadWindowBits_) / capacityBits)
+          : 0.0;
+      reportedBusLoad = estimatedBusLoad_;
+      warnHighLoad = reportedBusLoad > kBusLoadWarnThreshold;
+      busLoadWindowStartNs_ = nowNs;
+      busLoadWindowBits_ = 0;
+    }
+  }
+  if (warnHighLoad) {
+    ROS_WARN_STREAM_THROTTLE(
+        2.0,
+        "[SocketCanController] CAN bus load exceeded 50% redline on "
+            << deviceName_ << ": " << static_cast<int>(reportedBusLoad * 100.0)
+            << "% (threshold=" << static_cast<int>(kBusLoadWarnThreshold * 100.0) << "%)");
+  }
 }
 
 CanTransport::SendResult SocketCanController::send(const CanTransport::Frame &frame) {
@@ -222,6 +279,8 @@ CanTransport::SendResult SocketCanController::send(const CanTransport::Frame &fr
   }
 
   txOkCount_.fetch_add(1, std::memory_order_relaxed);
+  recordBusTrafficBits(estimateCanFrameBits(socketFrame.can_dlc, frame.isExtended),
+                       steadyNowNs());
   return SendResult::Ok;
 }
 
@@ -301,9 +360,21 @@ void SocketCanController::handleReceivedFrame(const struct can_frame &rxFrame) {
   if ((rxFrame.can_id & CAN_ERR_FLAG) != 0U) {
     rxErrorCount_.fetch_add(1, std::memory_order_relaxed);
     const canid_t errClass = rxFrame.can_id & CAN_ERR_MASK;
-    ROS_WARN_STREAM_THROTTLE(1.0,
-                             "[SocketCanController] CAN error frame on " << deviceName_
-                             << " (err_class=0x" << std::hex << errClass << std::dec << ")");
+    const bool isBusOff = (rxFrame.can_id & CAN_ERR_BUSOFF) != 0U;
+    if (isBusOff) {
+      const auto count = busOffCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+      lastBusOffSteadyNs_.store(steadyNowNs(), std::memory_order_relaxed);
+      ROS_ERROR_STREAM_THROTTLE(
+          1.0,
+          "[SocketCanController] CAN BUS-OFF detected on " << deviceName_
+          << " (bus_off_count=" << count
+          << ", err_class=0x" << std::hex << errClass << std::dec
+          << "); waiting for slow bus-off recovery (restart-ms)");
+    } else {
+      ROS_WARN_STREAM_THROTTLE(1.0,
+                               "[SocketCanController] CAN error frame on " << deviceName_
+                               << " (err_class=0x" << std::hex << errClass << std::dec << ")");
+    }
     ErrorFrameHandler errHandler;
     {
       std::lock_guard<std::mutex> lock(handlerMutex_);
@@ -314,8 +385,12 @@ void SocketCanController::handleReceivedFrame(const struct can_frame &rxFrame) {
     }
     return;
   }
+  const auto nowNs = steadyNowNs();
   rxOkCount_.fetch_add(1, std::memory_order_relaxed);
-  lastRxSteadyNs_.store(steadyNowNs(), std::memory_order_relaxed);
+  lastRxSteadyNs_.store(nowNs, std::memory_order_relaxed);
+  recordBusTrafficBits(
+      estimateCanFrameBits(rxFrame.can_dlc, (rxFrame.can_id & CAN_EFF_FLAG) != 0U),
+      nowNs);
   dispatchReceive(fromLinuxCanFrame(rxFrame));
 }
 
@@ -397,6 +472,14 @@ void SocketCanController::resetStats() {
   rxOkCount_.store(0, std::memory_order_relaxed);
   rxErrorCount_.store(0, std::memory_order_relaxed);
   rxShortReadCount_.store(0, std::memory_order_relaxed);
+  busOffCount_.store(0, std::memory_order_relaxed);
   lastTxLinkUnavailableSteadyNs_.store(0, std::memory_order_relaxed);
   lastRxSteadyNs_.store(0, std::memory_order_relaxed);
+  lastBusOffSteadyNs_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(busLoadMutex_);
+    busLoadWindowStartNs_ = 0;
+    busLoadWindowBits_ = 0;
+    estimatedBusLoad_ = 0.0;
+  }
 }
